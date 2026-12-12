@@ -11,7 +11,7 @@ Yoti 18+ check: set YOTI_SDK_ID, YOTI_API_KEY and BASE_URL (your public URL). AG
 import datetime, io, json, os, random, secrets, smtplib, sqlite3, time, urllib.request
 from email.message import EmailMessage
 from functools import wraps
-from flask import Flask, abort, flash, g, jsonify, redirect, make_response, render_template_string, request, session, url_for
+from flask import Flask, abort, flash, g, jsonify, redirect, make_response, render_template_string, request, send_from_directory, session, url_for
 from markupsafe import Markup, escape
 from PIL import Image, ImageOps
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -19,17 +19,38 @@ from werkzeug.security import check_password_hash, generate_password_hash
 DEV = os.environ.get("DEV", "1") == "1"
 DB = os.environ.get("DB", "campus.db")
 YOTI_SDK, YOTI_KEY = os.environ.get("YOTI_SDK_ID", ""), os.environ.get("YOTI_API_KEY", "")
-BASE_URL = os.environ.get("BASE_URL", "http://localhost:5000").rstrip("/")
+BASE_URL = os.environ.get("BASE_URL", os.environ.get("RENDER_EXTERNAL_URL", "http://localhost:5000")).rstrip("/")
 AGE_MODE = "yoti" if YOTI_SDK and YOTI_KEY else "dev" if os.environ.get("AGE_CHECK") == "dev" else "off"
 ADMINS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
+BETA_EMAILS = {e.strip().lower() for e in os.environ.get("BETA_EMAILS", "").split(",") if e.strip()}
+BETA_ONLY = os.environ.get("BETA_ONLY", "1") == "1"
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me")
+if not DEV:
+    required = ("SECRET_KEY", "SMTP_HOST", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "YOTI_SDK_ID", "YOTI_API_KEY")
+    missing = [key for key in required if not os.environ.get(key)]
+    if BETA_ONLY and not BETA_EMAILS:
+        missing.append("BETA_EMAILS (one or more invite addresses)")
+    if SECRET_KEY == "dev-only-change-me":
+        missing.append("a non-default SECRET_KEY")
+    if os.environ.get("AGE_CHECK") == "dev":
+        raise RuntimeError("AGE_CHECK=dev is only allowed when DEV=1.")
+    if missing:
+        raise RuntimeError("Production configuration is incomplete: " + ", ".join(missing))
+    if not BASE_URL.startswith("https://"):
+        raise RuntimeError("Production BASE_URL must use HTTPS.")
 BLOCKED = {"faculty", "staff", "employee", "employees", "alumni", "alum", "retiree", "retirees", "hr", "admin"}
 SEED = [("📚", "Study Buddies", "Find people to grind through finals with."), ("⚽", "Intramurals", "Pickup games and rec leagues."),
         ("🍜", "Foodies", "Cheap eats and dining hall hacks."), ("🎮", "Gamers", "Console, PC and tabletop."),
         ("👋", "Newcomers & Transfers", "New here? Start here.")]
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-me")
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
+app.secret_key = SECRET_KEY
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=not DEV,
+    MAX_CONTENT_LENGTH=8 * 1024 * 1024,
+)
 Image.MAX_IMAGE_PIXELS = 40_000_000  # refuse decompression bombs
 
 SCHEMA = """
@@ -104,10 +125,10 @@ def when(ts):
 def avatar(uid, name, size=38):
     """Round avatar: initial on a color, with the student's photo laid over it when they have one."""
     n = escape((name or "?")[:1].upper())
-    return Markup(f'<div class=av style="width:{size}px;height:{size}px;font-size:{int(size / 2.4)}px;background:hsl({(int(uid) * 47) % 360} 70% 50%)">'
+    return Markup(f'<div class=av style="width:{size}px;height:{size}px;font-size:{int(size / 2.4)}px;background:hsl({205 + (int(uid) * 47) % 16} 55% 45%)">'
                   f'{n}<img src="/photo/{int(uid)}" alt="" loading=lazy onerror="this.remove()"></div>')
 
-app.jinja_env.globals.update(avatar=avatar, when=when, hue=lambda i: (i * 47) % 360, ago=ago, admins=ADMINS)
+app.jinja_env.globals.update(avatar=avatar, when=when, hue=lambda i: 205 + (i * 47) % 16, ago=ago, admins=ADMINS)
 
 # ---------- auth ----------
 def matches(d, bases): return any(d == b or d.endswith("." + b) for b in bases)
@@ -166,6 +187,14 @@ def csrf():
         if not secrets.compare_digest(tok, session.get("t", "x").encode()):
             abort(400)
 
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    return response
+
 def page(body, **ctx):
     session.setdefault("t", secrets.token_hex(16))
     body = body.replace("@T", '<input type=hidden name=_t value="{{t}}">')
@@ -175,6 +204,18 @@ def page(body, **ctx):
 @app.route("/")
 def index():
     return redirect(url_for("discover"))
+
+@app.get("/healthz")
+def healthcheck():
+    q1("SELECT 1")
+    return jsonify(status="ok")
+
+@app.get("/service-worker.js")
+def service_worker():
+    response = make_response(send_from_directory(app.static_folder, "service-worker.js"))
+    response.headers["Service-Worker-Allowed"] = "/"
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
@@ -194,6 +235,8 @@ def signup():
             err = "Enter your school email."
         elif len(pw) < 8:
             err = "Password needs at least 8 characters."
+        elif not DEV and BETA_ONLY and email not in BETA_EMAILS:
+            err = "Campus Circle is in a limited beta. Your email isn't on the invite list."
         else:
             if not sch:  # school missing from the list: any .edu domain is a US college, so add it for review
                 hit = school_for_domain(d)
@@ -637,11 +680,15 @@ def profile():
 
 # ---------- UI ----------
 BASE = """<!doctype html><html lang=en><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Campus Circle</title><style>
-:root{--bg:#fff;--fg:#1c1c1e;--mut:#8e8e93;--card:#f3f3f6;--line:#e8e8ee;--grad:linear-gradient(135deg,#fd297b,#ff5864 55%,#ff655b)}
-@media(prefers-color-scheme:dark){:root{--bg:#0c0c10;--fg:#f4f4f6;--mut:#9a9aa3;--card:#181820;--line:#26262f}}
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name=theme-color content="#2563eb">
+<meta name=apple-mobile-web-app-capable content="yes"><meta name=apple-mobile-web-app-title content="Campus Circle">
+<link rel=manifest href="{{url_for('static',filename='manifest.webmanifest')}}">
+<link rel=apple-touch-icon href="{{url_for('static',filename='icon-192.png')}}">
+<title>Campus Circle</title><style>
+:root{--bg:#fff;--fg:#172033;--mut:#64748b;--card:#f1f5f9;--line:#dbe3ee;--accent:#2563eb;--grad:linear-gradient(135deg,#1d4ed8,#2563eb 55%,#60a5fa)}
+@media(prefers-color-scheme:dark){:root{--bg:#0b1220;--fg:#e5eaf2;--mut:#94a3b8;--card:#172033;--line:#293548;--accent:#60a5fa}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-a{color:inherit}.mut{color:var(--mut)}.err{color:#ff4458;font-weight:600}.logo{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+a{color:inherit}.mut{color:var(--mut)}.err{color:var(--accent);font-weight:600}.logo{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
 .app{max-width:480px;margin:auto;min-height:100vh;padding:68px 16px 92px}
 .top,.tabs{position:fixed;left:50%;transform:translateX(-50%);width:100%;max-width:480px;background:var(--bg);z-index:5}
 .top{top:0;height:56px;display:flex;align-items:center;justify-content:center;border-bottom:1px solid var(--line);font-weight:800;font-size:22px;letter-spacing:-.5px}
@@ -658,9 +705,9 @@ input,select,textarea{width:100%;padding:12px 14px;margin:6px 0;border:1px solid
 .info{position:relative;padding:70px 20px 20px;background:linear-gradient(transparent,#000b)}.info h2{margin:0;font-size:28px}.info p{margin:6px 0 10px}
 .chip{display:inline-block;padding:3px 11px;margin:2px 4px 2px 0;border-radius:99px;background:#ffffff33;font-size:13px}.chip.s{background:var(--grad)}
 .stamp{position:absolute;top:30px;padding:2px 12px;border:4px solid;border-radius:8px;font-weight:800;font-size:26px;opacity:0}
-.stamp.like{left:20px;color:#2ee59d;transform:rotate(-14deg)}.stamp.nope{right:20px;color:#ff4458;transform:rotate(14deg)}
+.stamp.like{left:20px;color:#60a5fa;transform:rotate(-14deg)}.stamp.nope{right:20px;color:#cbd5e1;transform:rotate(14deg)}
 .btns{display:flex;justify-content:center;gap:30px;margin-top:22px}.btns button{width:66px;height:66px;border-radius:50%;border:0;background:var(--card);font-size:28px;box-shadow:0 4px 14px #0003;cursor:pointer}
-#yes{color:#fd297b}#no{color:#8e8e93}
+#yes{color:var(--accent)}#no{color:var(--mut)}
 .overlay{position:fixed;inset:0;background:#000e;color:#fff;z-index:20;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:30px;text-align:center}
 .overlay[hidden]{display:none}.overlay .btn{max-width:280px}
 .stories{display:flex;gap:14px;overflow-x:auto;padding:4px 0 14px}.story{flex:none;width:68px;text-align:center;font-size:12px;text-decoration:none}
@@ -677,12 +724,28 @@ input,select,textarea{width:100%;padding:12px 14px;margin:6px 0;border:1px solid
 </style></head><body>
 <header class=top><span class=logo>campus circle</span></header>
 <main class=app>{% for m in get_flashed_messages() %}<div class=flash>{{m}}</div>{% endfor %}{{ body|safe }}</main>
+<details class="app-install" style="max-width:480px;margin:0 auto 78px;padding:0 16px">
+<summary class=mut>Install Campus Circle</summary>
+<p class=mut style="font-size:13px">On iPhone or iPad, open this page in Safari, tap Share, then choose <b>Add to Home Screen</b>. On other devices, use your browser's install option.</p>
+<button id=install-app class=btn hidden>Install app</button></details>
 {% if not bare %}<nav class=tabs>
 <a href="/discover" class="{{'on' if tab=='discover'}}"><b>🔥</b>Discover</a>
 <a href="/communities" class="{{'on' if tab=='communities'}}"><b>👥</b>Communities</a>
 <a href="/events" class="{{'on' if tab=='events'}}"><b>📅</b>Events</a>
 <a href="/chats" class="{{'on' if tab=='chats'}}"><b>💬</b>Chats</a>
-<a href="/me" class="{{'on' if tab=='me'}}"><b>👤</b>Profile</a></nav>{% endif %}</body></html>"""
+<a href="/me" class="{{'on' if tab=='me'}}"><b>👤</b>Profile</a></nav>{% endif %}
+<script>
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/service-worker.js').catch(e => console.error('Service worker registration failed:', e));
+let installPrompt;
+addEventListener('beforeinstallprompt', e => {e.preventDefault();installPrompt=e;document.getElementById('install-app').hidden=false});
+document.getElementById('install-app').addEventListener('click', async () => {
+  if (!installPrompt) return;
+  await installPrompt.prompt();
+  installPrompt=null;
+  document.getElementById('install-app').hidden=true;
+});
+if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) document.querySelector('.app-install').hidden=true;
+</script></body></html>"""
 
 SIGNUP = """<h1 class=logo style="font-size:38px;margin:10px 0 4px">Find your people.</h1>
 <p class=mut>Verified students only, from your own campus.</p>{% if err %}<p class=err>{{err}}</p>{% endif %}
@@ -709,8 +772,8 @@ LOGIN = """<h1 class=logo style="font-size:38px;margin:10px 0 4px">Welcome back<
 <p class=mut style="text-align:center">New here? <a href="/signup">Create an account</a></p>"""
 
 DISCOVER = """{% if cards %}<div class=stack id=stack>{% for c in cards|reverse %}
-<div class=card data-id="{{c.r.id}}" style="background:linear-gradient(160deg,hsl({{hue(c.r.id)}} 85% 58%),hsl({{hue(c.r.id)+50}} 80% 36%))">
-<div class=initial>{{c.r.name[0]|upper}}</div><img class=photo src="/photo/{{c.r.id}}" alt="" draggable=false onerror="this.remove()"><span class="stamp like">CONNECT</span><span class="stamp nope">PASS</span>
+<div class=card data-id="{{c.r.id}}" style="background:linear-gradient(160deg,hsl({{hue(c.r.id)}} 75% 55%),hsl({{hue(c.r.id)+15}} 70% 35%))">
+ n<div class=initial>{{c.r.name[0]|upper}}</div><img class=photo src="/photo/{{c.r.id}}" alt="" draggable=false onerror="this.remove()"><span class="stamp like">CONNECT</span><span class="stamp nope">PASS</span>
 <div class=info><button class=flag title="Report this profile" aria-label=Report onpointerdown="event.stopPropagation()" onclick="reportCard(this.closest('.card'))">⚑</button><h2>{{c.r.name}}{% if c.r.year %}<span style="font-weight:400;font-size:20px"> {{c.r.year}}</span>{% endif %}</h2>
 <div>{{c.r.major}}</div><p>{{c.r.bio}}</p>{% for t in c.tags %}<span class="chip {{'s' if t in c.shared}}">{{t}}</span>{% endfor %}</div></div>{% endfor %}</div>
 <div class=btns id=btns><button id=no aria-label=Pass>✕</button><button id=yes aria-label=Connect>♥</button></div>{% endif %}

@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: campus-circle
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /healthz
+    disk:
+      name: campus-circle-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DEV
+        value: "0"
+      - key: DB
+        value: /var/data/campus.db
+      - key: SECRET_KEY
+        generateValue: true
+      - key: AGE_CHECK
+        value: yoti
+      - key: BETA_ONLY
+        value: "1"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: YOTI_SDK_ID
+        sync: false
+      - key: YOTI_API_KEY
+        sync: false
+      - key: BASE_URL
+        sync: false
+      - key: BETA_EMAILS
+        sync: false

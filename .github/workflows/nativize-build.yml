@@ -1,0 +1,65 @@
+name: Nativize Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    name: iOS (compile, unsigned)
+    runs-on: macos-26
+    env:
+      CAPACITOR_SERVER_URL: ${{ vars.CAPACITOR_SERVER_URL || 'https://campus-circle.onrender.com' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies and build web
+        run: |
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps typescript @capacitor/core@^8 @capacitor/cli@^8 @capacitor/ios@^8 @capacitor/splash-screen@^8
+          bash ./nativize-inject.sh
+      - name: Add iOS platform and sync
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+        run: |
+          if [ ! -f ios/App/App.xcodeproj/project.pbxproj ]; then
+            rm -rf ios
+            npx cap add ios
+          fi
+          npx cap sync ios
+          bash ./nativize-permissions.sh
+      - name: Resolve native dependencies
+        working-directory: ios/App
+        env:
+          LANG: en_US.UTF-8
+          LC_ALL: en_US.UTF-8
+        run: pod install
+      - name: Compile app
+        working-directory: ios/App
+        run: |
+          if [ -d App.xcworkspace ]; then PROJ='-workspace App.xcworkspace'; else PROJ='-project App.xcodeproj'; fi
+          xcodebuild $PROJ \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath DerivedDataSim \
+            clean build
+      - name: Package iOS Simulator preview
+        working-directory: ios/App
+        run: |
+          APP_PATH=$(find DerivedDataSim/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' -type d | head -n 1)
+          test -d "$APP_PATH"
+          rm -rf "../nativize-downloads/Nativized iOS Preview"
+          mkdir -p "../nativize-downloads/Nativized iOS Preview"
+          cp ../../NATIVIZE_README.md "../nativize-downloads/Nativized iOS Preview/README.md"
+          ditto "$APP_PATH" "../nativize-downloads/Nativized iOS Preview/$(basename "$APP_PATH")"
+          (cd "../nativize-downloads/Nativized iOS Preview" && /usr/bin/tar -czf ios-simulator-preview-app.tar.gz "$(basename "$APP_PATH")")
+      - name: Upload iOS Simulator preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nativized iOS Preview
+          path: ios/nativize-downloads/Nativized iOS Preview/**
+          if-no-files-found: error
